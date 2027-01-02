@@ -270,6 +270,9 @@ func resolveUIFontWithInstalled(choice string, installed []string) uiFontResolut
 		return ""
 	}
 	if choice == "" {
+		if uiVietnamese.Load() {
+			return uiFontResolution{stack: systemUIFont}
+		}
 		return uiFontResolution{
 			stack:   appFont,
 			matched: findExactBeforeGeneric(appFont),
@@ -435,6 +438,9 @@ var (
 func (a *app) view(c *ui.Context) {
 	defer a.holdSettings()()
 	a.beginMenus(&a.menus)
+	if a.theater && !a.biliKeepsTopBar() { // no top bar to hang the download dock from; the user's own full-screen window has one (#1544)
+		a.dl.floatOpen = false
+	}
 	if want := a.paletteFor(a.effectiveIsDark(), a.mode); pal.dark != want.dark || pal.accent != want.accent {
 		pal = want
 	}
@@ -510,7 +516,7 @@ func (a *app) view(c *ui.Context) {
 		if a.mode.isPlugin() {
 			a.mainVideo.off = !a.pluginPlaying() || a.settingsOpen || a.upd.dialogOpen || a.pluginModalOpen() || a.picViewer.open
 		} else {
-			a.mainVideo.off = giftOpen || a.group.open || a.cmShare != nil || a.picViewer.open || a.dyPreview.open || a.upd.dialogOpen || a.loginOpen && a.login.verify && a.web.v != nil
+			a.mainVideo.off = giftOpen || a.group.open || a.cmShare != nil || a.picViewer.open || a.dyPreview.open || a.upd.dialogOpen || a.loginOpen && a.login.verify && a.dyWeb().v != nil
 		}
 	}
 	if a.fq != nil && a.fq.reader.autoRead.active && a.mode != modeFanqie && !a.fqBeside() && !a.fqHosted() {
@@ -607,8 +613,13 @@ func (a *app) view(c *ui.Context) {
 			a.hgPickerKeys(c) // before ↑/↓, the seek keys and Escape, which it takes while 选集 picks
 		}
 	}
-	if step := a.playerStep(); step != nil && !modalOpen && !textFocused {
-		a.stepKeys(c, step)
+	if s := a.scrollables.comments; s != nil && !modalOpen && !textFocused {
+		a.commentPageKeys(c, s)
+	}
+	if !modalOpen && !textFocused {
+		if step, upDown := a.playerStep(), a.upDownMode(); step != nil || upDown == pluginInputVolume {
+			a.stepKeys(c, upDown, step)
+		}
 	}
 	if a.isShortVideo() && !modalOpen && !textFocused {
 		if s := a.shownVideo(); s != nil && s.v.Live == nil && !s.v.IsAlbum() && len(s.v.Chapters) > 0 {
@@ -790,9 +801,15 @@ func (a *app) view(c *ui.Context) {
 		if chat := a.liveChat; chat != nil && chat.view != nil {
 			ui.WebView(c.Key("live-web"), chat.view).Absolute().Top(0).Left(0).Size(4, 4).ZIndex(-3)
 		}
-		if a.web.v != nil && a.web.layout && !a.loginOpen { // the login lays it out itself
-			// Laid out for a script, under the app: the rows paint over it.
-			ui.WebView(c.Key("bg-web"), a.web.v).Absolute().Top(0).Left(0).Right(0).Bottom(0).ZIndex(-2)
+		if w := a.dyWeb(); w.a == a && w.v != nil && !a.loginOpen { // the login lays it out itself
+			if w.layout {
+				// Laid out for a script, under the app: the rows paint over it.
+				ui.WebView(c.Key("bg-web"), w.v).Absolute().Top(0).Left(0).Right(0).Bottom(0).ZIndex(-2)
+			} else {
+				// Keep a real desktop viewport even while hidden so Douyin's bdms
+				// never signs requests with innerWidth=0 / innerHeight=0.
+				ui.WebView(c.Key("bg-web"), w.v).Absolute().Top(0).Left(0).Size(1280, 800).Opacity(0).ZIndex(-3)
+			}
 		}
 		if a.ttWeb.v != nil && a.ttWeb.layout {
 			title := a.ttWeb.title
@@ -997,6 +1014,7 @@ func (a *app) view(c *ui.Context) {
 	a.dyPreviewDialog(c)
 	a.downloadsDialog(c) // 抖音, TikTok and 红果's (#315)
 	a.episodePickDialog(c)
+	a.keepLastAccount()
 	if a.isShortVideo() {
 		a.commentGroupDialog(c)
 		a.commentShareDialog(c)
@@ -1303,10 +1321,11 @@ func fitSearchField(l, r, mid float32) (left, width float32) {
 // stageSearchField is where the search field sits in the stage in 网页全屏
 // and 全屏 (#1636), clear of the back button and the window's own buttons;
 // false on a stage too small to give up the room, or with nothing over the
-// picture: 清屏, or no video yet.
+// picture: 清屏, 全屏隐藏搜索栏 in 全屏, or no video yet. With the field
+// hidden, the search shortcut leaves 全屏 for the top bar's field, as in 清屏.
 func (a *app) stageSearchField(c *ui.Context) (left, width float32, ok bool) {
 	b := a.pictureBounds
-	if !a.theater || a.clear || a.shownVideo() == nil || b.H < 240 {
+	if !a.theater || a.clear || a.fsHideSearch && a.fullScreen() || a.shownVideo() == nil || b.H < 240 {
 		return 0, 0, false
 	}
 	winW, _ := c.Size()
@@ -1342,7 +1361,7 @@ func (a *app) topLeftMax(c *ui.Context) float32 {
 		r = w - 330
 	}
 	minSearch := min(float32(searchMinW), max(180, r-brandBarLeft()-210))
-	return max(80, r-2*topGap-minSearch-brandBarLeft())
+	return max(136, r-2*topGap-minSearch-brandBarLeft()) // the logo and two buttons at least, which do not shrink
 }
 
 // measured keeps v, a size laid out last frame that the next one lays out
@@ -1362,13 +1381,14 @@ func measuredServices(sv ui.Services, at *float32, v float32) {
 // search field.
 func (a *app) topLeft(c *ui.Context, key string, children func()) {
 	g := ui.Row(c.Key(key)).Gap(4).AlignItems(ui.Center).Shrink(1).MinWidth(0).MaxWidth(a.topLeftMax(c))
+	x, _ := a.browserChromeInset(c) // the bar's own left, which tabs down the side move in (#1879)
 	if b := g.Bounds(); b.W > 0 {
-		measured(c, &a.topLeftEnd, b.X+b.W)
+		measured(c, &a.topLeftEnd, b.X+b.W-x)
 	}
 	sv := c.Services()
 	g.Draw(func(_ *ui.Painter, r ui.Rect) {
 		if r.W > 0 {
-			measuredServices(sv, &a.topLeftEnd, r.X+r.W)
+			measuredServices(sv, &a.topLeftEnd, r.X+r.W-x)
 		}
 	})
 	g.Children(children)
@@ -1754,15 +1774,14 @@ func (a *app) profileHeader(c *ui.Context, u dy.User, isSelf bool) {
 				ids = append(ids, "IP属地："+u.Place)
 			}
 			if len(ids) > 0 {
-				ui.Text(c, tl(strings.Join(ids, "   "))).FontSize(12).TextColor(pal.faint).SingleLine()
+				ui.Text(c, tl(strings.Join(ids, "   "))).FontSize(12).TextColor(pal.meta()).SingleLine()
 			}
 			if u.Signature != "" {
-				// On one line: a signature's blank lines would leave the second empty but for its ellipsis.
-				sig := strings.Join(strings.Fields(u.Signature), " ")
+				sig, mentions := signatureLine(u)
 				if a.isTikTok() {
-					ui.Text(c, tl(sig)).FontSize(12.5).TextColor(pal.faint).MaxLines(2)
+					ui.Text(c, tl(sig)).FontSize(12.5).TextColor(pal.meta()).MaxLines(2)
 				} else {
-					a.descText(c, a.cur(), nil, sig, 12.5, pal.faint, pal.strong, nil)
+					a.descText(c, a.cur(), nil, sig, 12.5, pal.meta(), pal.strong, nil, mentions...)
 				}
 			}
 		})
@@ -1814,12 +1833,12 @@ func (a *app) accountCounts(c *ui.Context, u dy.User, own bool, nameSize, numSiz
 		}
 		tab := relationTab(i)
 		if !own || tab > relFollowers {
-			ui.Row(c).Gap(4).AlignItems(ui.Baseline).Children(func() { body(pal.muted, pal.text) })
+			ui.Row(c).Gap(4).AlignItems(ui.Baseline).Children(func() { body(pal.meta(), pal.text) })
 			continue
 		}
 		b := ui.ButtonBase(c.Key("count:" + kv[0])).Row().Gap(4).AlignItems(ui.Baseline).FocusRing(false).
 			Label(tl("查看" + kv[0])).Cursor(ui.CursorPointer)
-		b.Children(func() { body(onOff(b.Hovered(), pal.text, pal.muted), onOff(b.Hovered(), pal.accent, pal.text)) })
+		b.Children(func() { body(onOff(b.Hovered(), pal.text, pal.meta()), onOff(b.Hovered(), pal.accent, pal.text)) })
 		if b.Clicked() {
 			a.openRelations(tab)
 		}
@@ -1851,7 +1870,8 @@ func (a *app) topBar(c *ui.Context, p *page) {
 			// 我的 is a root, so it names itself here and backs to the pages it
 			// was opened over; any page over it backs as usual.
 			mine := a.isMine(p) && p == a.pages[0] && a.mineFrom != nil && !(p.grid && p.playing) // a video of it plays: back to its covers first
-			if mine || len(a.pages) > 1 || p.grid && p.playing {
+			room := a.enteredLiveRoom(p)                                                          // back to its preview
+			if mine || len(a.pages) > 1 || p.grid && p.playing || room != nil {
 				if iconButton(c.Key("back"), iconBack, 18, pal.muted, "返回").Clicked() {
 					if mine {
 						a.backMine()
@@ -1875,6 +1895,8 @@ func (a *app) topBar(c *ui.Context, p *page) {
 			}
 			if mine {
 				ui.Text(c, tl("我的")).FontSize(15).FontWeight(boldWeight(600)).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0).MaxWidth(220)
+			} else if room != nil {
+				ui.Text(c, tl(room.v.Author+"的直播")).FontSize(15).FontWeight(boldWeight(600)).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0).MaxWidth(220)
 			} else if a.pages[0] != p || p.grid && p.playing {
 				if p.query == "" || p.plays() || a.mode != modeDouyin {
 					ui.Text(c, tl(p.title)).FontSize(15).FontWeight(boldWeight(600)).TextColor(pal.text).SingleLine().Shrink(1).MinWidth(0).MaxWidth(220)
@@ -2018,6 +2040,7 @@ func (a *app) grid(c *ui.Context, p *page) {
 	} else if n := p.find.count(len(p.list)); n > 0 {
 		nCardRows = (lead + n + cols - 1) / cols
 	}
+	p.revealGridWatched(cols, side, lead, hasBig, nCardRows)
 	totalRows := nCardRows + 1 // trailing status/footer row
 	if p == a.picks {
 		a.settlePickPreview(c, a.restPreview(hasBig))
@@ -2188,7 +2211,7 @@ func (a *app) card(c *ui.Context, p *page, i int, s *slot, viewport ui.Element) 
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.06))
 			}
 			a.dislikeButton(c, p, i, b.Hovered())
-			if v.ID != "" && v.ID == p.cameFrom {
+			if v.ID != "" && (v.ID == p.cameFrom || v.ID == p.gridWatched) {
 				cameFromMark(c)
 			}
 			if v.Live != nil {
@@ -2276,6 +2299,9 @@ func (a *app) bigCard(c *ui.Context, p *page, s *slot, width, height float32, vi
 			previewControls(c, &a.pickPrev.paused, &a.pickPrev.sound, a.sync)
 		} else {
 			a.watchBar(c, a.dyWatched(p, v), pal.accent)
+		}
+		if v.ID != "" && v.ID == p.gridWatched {
+			cameFromMark(c)
 		}
 		a.dislikeButton(c, p, 0, b.Hovered())
 	})
@@ -2392,6 +2418,7 @@ const (
 	doubleFullscreen
 	doublePlayPause
 	doubleNone
+	doubleLocalBookmark
 )
 
 // The system can still report a double click after the first click toggled playback.
@@ -2487,6 +2514,12 @@ func (a *app) pictureInput(p *page, ev ui.InputEvent) bool {
 			case started.mouse && s != nil && dy >= swipeDistance && dy > dx:
 				a.stepVideo(p, onOff(ev.Y < started.y, 1, -1), time.Now())
 			case started.mouse && (started.moved || max(dx, dy) >= clickSlop): // a drag
+			case s != nil && s.v.Live != nil && started.second: // the click before went into the room
+			case s != nil && a.livePreviews(p, s):
+				if !suppressed {
+					a.enterLiveRoom(s)
+					a.pictureTap = pictureTap{slot: s, nav: started.nav, at: ev.Time}
+				}
 			case s == nil || s.v.Live != nil || action == doubleNone:
 				if !suppressed {
 					a.toggle()
@@ -2501,6 +2534,11 @@ func (a *app) pictureInput(p *page, ev ui.InputEvent) bool {
 				}
 				if action == doubleFullscreen {
 					a.toggleFullScreen()
+					break
+				}
+				if action == doubleLocalBookmark {
+					a.localBookmarkOn(s)
+					a.pictureTap = pictureTap{slot: s, nav: started.nav, at: ev.Time}
 					break
 				}
 				a.likeOn(s)
@@ -2718,17 +2756,25 @@ func (a *app) stage(c *ui.Context, p *page) {
 		// With 沉浸播放 off the bar stays through playback: it sits under the
 		// picture, not over the bottom of it where subtitles are (#901). In
 		// 沉浸播放 it comes and goes, and the picture keeps the whole stage.
-		if a.keepOverlay && !a.clear && !s.v.IsAlbum() {
+		// Its key held shows the bar over the picture, which does not shrink for it.
+		if a.keepOverlay && a.overlaysKept() && !a.clear && !s.v.IsAlbum() {
 			picture.Bottom(barH)
 			ui.Box(c.Key("bar-dock")).Absolute().Left(0).Right(0).Bottom(0).Height(barH).Background(ui.RGB(0, 0, 0)).PassThrough()
 		}
 		overBar := over && bounds.H > 0 && py >= bounds.H-barH-6
 		overOverlay := over && !a.clear && a.stageHUD.overlayHovered
-		pinned := (!a.clear && (a.keepOverlay || s.descOpen)) || a.paused || a.dragging || a.listen || a.pipOn || a.liveFullscreenCompose ||
+		pinned := (!a.clear && (a.overlaysKept() || s.descOpen)) || a.paused || a.dragging || a.listen || a.pipOn || a.liveFullscreenCompose ||
 			a.qualityOpen || a.speedOpen || a.volumeOpen || a.dmSettingsOpen || a.subtitleOpen || a.chaptersOpen || a.scaleOpen || a.barMoreOpen || a.moreOpen || a.shareOpen ||
 			a.collectFolders != nil && a.collectFolders.open || a.lv.catOpen ||
 			c.Focused(a.dmBox) || a.theater && c.Focused(a.searchBox) || overBar || overOverlay
 		wantControls, hideIn := a.stageHUD.want(now, px, py, over, pinned, a.clear)
+		// In 隐身模式 the pointer on the upper half leaves the picture alone (#1848),
+		// but for where the rail is and, in 网页全屏, the bar at the top.
+		bare := a.stealth.on && over && !pinned && py < bounds.H/2 && px < bounds.W-railShadeW && (!a.theater || py > stageTopH)
+		a.stageHUD.bare = bare
+		if bare {
+			wantControls, hideIn = false, 0
+		}
 		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -2810,7 +2856,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 			a.drawSeekBuffering(c, s, at)
 		}
 		if left, ok := a.tickLiveSkip(p, s, a.clockNow()); ok {
-			a.liveSkipHint(c, left)
+			a.liveSkipHint(c, left, a.livePreviews(p, s))
 		}
 		if !s.v.IsAlbum() {
 			if s.v.Live == nil {
@@ -2918,6 +2964,9 @@ func (a *app) stage(c *ui.Context, p *page) {
 				a.controls(c, s, at, bounds.W, alpha, wantControls, controls)
 			}
 		})
+		if !a.clear && a.livePreviews(p, s) {
+			a.livePreviewButton(c, s, bounds.H, barH)
+		}
 		if a.liveFullscreenCompose {
 			a.liveFullscreenCommentInput(c, bounds.W, barH)
 		}
@@ -2925,7 +2974,7 @@ func (a *app) stage(c *ui.Context, p *page) {
 		if overOverlay && !overlayHovered {
 			c.After(controlsHideAfter)
 		}
-		if !s.v.IsAlbum() && s.v.Live == nil {
+		if !s.v.IsAlbum() && s.v.Live == nil && !bare {
 			a.miniProgress(c, "mini-progress", a.fullScreen(), func() time.Duration {
 				if s.vp != nil {
 					return s.at()
@@ -2938,6 +2987,10 @@ func (a *app) stage(c *ui.Context, p *page) {
 		a.drawStageClock(c, a.fullScreen(), alpha)
 	})
 }
+
+// stageTopH is how far down stageTopOverlay reaches, its search field and the
+// shade under it.
+const stageTopH = 76
 
 // stageTopOverlay draws the top-left back button (theaterBack) and the search
 // field (#1636) over the short-video stage in 网页全屏 (#549), as
@@ -3089,12 +3142,14 @@ func (a *app) playbackStatus(c *ui.Context, s *slot) {
 		msg = "主播已下播"
 	case errors.Is(err, media.ErrNoSystemPlayer):
 		msg = "系统缺少媒体功能，Windows N 版需安装 Media Feature Pack"
+	case errors.Is(err, media.ErrMissingPlugin):
+		msg = "系统缺少视频解码插件"
 	}
 	ui.Column(c.Key("playback-status")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Gap(12).PassThrough().Children(func() {
 		ui.Text(c, tl(msg)).FontSize(14).TextColor(white).PassThrough()
 		// The cause in small print, Douyin's as TikTok's: a screenshot of it
 		// says what failed (#32).
-		ui.Text(c, tl(err.Error())).FontSize(11.5).TextColor(vid.muted).MaxLines(3).TextAlign(ui.Center).MaxWidth(420).PassThrough()
+		ui.Text(c, tl(err.Error())).FontSize(11.5).TextColor(vid.muted).MaxLines(5).TextAlign(ui.Center).MaxWidth(420).PassThrough()
 		if ui.Button(c.Key("retry-video"), tl("重新加载")).Clicked() {
 			s.liveFreshAt, s.liveFrom = time.Time{}, 0
 			a.release(s)
@@ -3109,7 +3164,7 @@ func (s *slot) clearDanmaku() {
 
 func (a *app) briefCaption(s *slot, alpha float32, active bool) bool {
 	return a.keepIdleCaption && a.mode == modeDouyin && !isLocalVideo(s.v) && s.v.Live == nil && !s.v.IsAlbum() &&
-		!active && alpha <= 0.01
+		!active && alpha <= 0.01 && !a.stageHUD.bare
 }
 
 var captionShade = ui.RGBA(0, 0, 0, 0.55)
@@ -3167,6 +3222,13 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 		if s.coCreatorsOpen && len(s.v.CoCreators) > 0 {
 			hovered = a.coCreatorList(c, p, s.v) || hovered
 		}
+		if !compact && a.mode == modeDouyin && a.videoRecommended(s) {
+			ui.Row(c.Key("recommended")).AlignSelf(ui.Start).Height(22).PaddingX(8).Gap(4).Radius(11).AlignItems(ui.Center).PassThrough().
+				Background(ui.RGBA(255, 255, 255, 0.16)).Children(func() {
+				ui.Icon(c, iconCheck).Size(12, 12).TextColor(white)
+				ui.Text(c, tl("我推荐了")).FontSize(12).FontWeight(boldWeight(600)).TextColor(white).SingleLine()
+			})
+		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			name := tl("@"+s.v.Author) + a.remark(s.v.AuthorID)
 			b := ui.ButtonBase(c.Key("author")).Shrink(1).MinWidth(0).FocusRing(false).Label(rawStr(name))
@@ -3213,7 +3275,6 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 				}
 			}
 			if !compact && a.mode == modeDouyin && s.v.Live == nil && s.v.Music.ID != "" && !a.hideMusic {
-				ui.Box(c).Grow(1)
 				a.musicChip(c, s, &hovered)
 			}
 		})
@@ -3263,19 +3324,23 @@ func (a *app) caption(c *ui.Context, p *page, s *slot, stageH, alpha float32, ac
 			if m.Updated > 0 {
 				text += fmt.Sprintf("，更新至第%d集", m.Updated)
 			}
-			b := ui.ButtonBase(c.Key("mix")).AlignSelf(ui.Start).Height(30).PaddingX(12).Gap(6).Radius(8).AlignItems(ui.Center).FocusRing(false).Label(tl("合集："+m.Name)).Margin(4, 0, 0, 0)
-			bg := ui.RGBA(255, 255, 255, 0.14)
-			if b.Hovered() {
-				hovered = true
-				bg = ui.RGBA(255, 255, 255, 0.22)
-			}
-			b.Background(bg).Children(func() {
-				ui.Icon(c, iconLayers).Size(14, 14).TextColor(white)
-				ui.Text(c, tl(text)).FontSize(12.5).FontWeight(500).TextColor(white).SingleLine()
+			ui.Row(c).Gap(8).Margin(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+				chip := func(key, label, text string, icon *ui.SVG) ui.Element {
+					b := ui.ButtonBase(c.Key(key)).Height(30).PaddingX(12).Gap(6).Radius(8).AlignItems(ui.Center).FocusRing(false).Label(tl(label))
+					hovered = hovered || b.Hovered()
+					b.Background(ui.RGBA(255, 255, 255, onOff[float32](b.Hovered(), 0.22, 0.14))).Children(func() {
+						ui.Icon(c, icon).Size(14, 14).TextColor(white)
+						ui.Text(c, tl(text)).FontSize(12.5).FontWeight(500).TextColor(white).SingleLine()
+					})
+					return b
+				}
+				if chip("mix", "合集："+m.Name, text, iconLayers).Shrink(1).MinWidth(0).Clicked() { // 合集 beside the video, as the avatar opens TA的作品 (#266)
+					a.toggleVideoSheet(s, sheetTabMix)
+				}
+				if m.Episode > 0 && m.Episode < m.Updated && chip("mix-next", "下一集", "下一集", iconNext).Shrink(0).Clicked() {
+					a.playNextEpisode(p, s)
+				}
 			})
-			if b.Clicked() { // 合集 beside the video, as the avatar opens TA的作品 (#266)
-				a.toggleVideoSheet(s, sheetTabMix)
-			}
 		}
 	})
 	return hovered
@@ -3432,27 +3497,49 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 		compact := !single && widths[0] > 0 && need > inner
 		// Reserve the core controls first. Allocate the remaining DIP in priority
 		// order, independent of the order in which the buttons are drawn.
-		space := w - 280
+		// English labels are longer than the Chinese ones.
+		label := func(zh, en float32) float32 { return onOff(latinUI(), en, zh) }
+		space := w - label(280, 320)
+		if gap > 2 { // the wider gaps
+			space -= 10
+		}
 		chapters := w >= 440
 		if chapters && len(s.v.Chapters) > 0 {
-			space -= chapterBarNeed(w)
+			space -= chapterBarCompactNeed
 		}
 		reserve := func(width float32) bool {
 			space -= width
 			return space >= 0
 		}
+		// The folder button's room is kept with 清屏 on or off: pressing 清屏
+		// leaves the rest of the bar where it is.
 		if _, ok := a.shortVideoBookmarkItem(s); single && ok {
 			space -= barFolderNeed
 		}
 		showClock := reserve(110)
 		rotate := reserve(50)
-		picture := reserve(155)
-		danmaku := reserve(85)
-		fieldWidth := min(260, max(144, w*0.2))
+		danmaku := reserve(label(85, 115))
+		fullField, togglesNeed := min(260, max(144, w*0.2)), label(80, 125)
+		if ordered {
+			togglesNeed = label(155, 215)
+		}
+		fieldWidth := fullField
+		if left := space - gap - togglesNeed; left >= 128 { // a shorter field lets 倒序 and 清屏 in
+			fieldWidth = min(fieldWidth, left)
+		}
 		input := reserve(fieldWidth + gap)
-		toggles := reserve(onOff(ordered, float32(240), 170))
+		toggles := reserve(togglesNeed)
+		autoNext := reserve(label(80, 105))
+		picture := reserve(label(155, 180))
+		// 清屏 hides the rail with its 收藏, so the folder button is on the bar
+		// then (#1367); else it goes into 更多 along with 画面 and 字幕 (#2028).
+		folder := a.clear || picture
+		if single && !folder {
+			fieldWidth = min(fullField, fieldWidth+barFolderNeed)
+		}
 		fitDirect := reserve(fit.width())
 		extras := reserve(160)
+		immersive := reserve(32 + gap) // after the rest: short of room it alone goes
 		var extra []func()
 		place := func(direct bool, draw func()) {
 			if single && !direct {
@@ -3479,7 +3566,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 					place(rotate, func() { a.rotateVideoButton(c) })
 					if single {
-						a.barMore(c, extra)
+						a.barMore(c, &a.barMoreOpen, extra)
 					}
 					full := a.videoFull()
 					fb := iconButton(c.Key("full"), onOff(full, iconShrink, iconExpand), 16, white, onOff(full, "退出全屏", "全屏"))
@@ -3570,14 +3657,16 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 			// measured too narrow to wrap; one DIP keeps it off the filled bottom line.
 			ui.Box(c).MinWidth(1).Grow(1)
 			groups[2] = group("toggle-group").Children(func() {
-				place(toggles, func() {
-					if !live {
+				if !live {
+					place(autoNext, func() {
 						next := toggleChip(c.Key("next"), "连播", a.autoNext)
 						a.keyBadge(c, next, actAutoNext)
 						if next.Clicked() {
 							a.autoNext = !a.autoNext
 						}
-					}
+					})
+				}
+				place(toggles, func() {
 					if !live && ordered && toggleChip(c.Key("reverse"), "倒序", a.reverseNext).Clicked() {
 						a.reverseNext = !a.reverseNext
 					}
@@ -3603,7 +3692,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 				if !live {
 					a.speedMenu(c)
 				}
-				a.barFolderButton(c, s)
+				place(folder, func() { a.barFolderButton(c, s) })
 				place(extras, func() {
 					if !live && !a.isTikTok() && !local { // 稍后再看 is Douyin's own
 						on := a.later[s.v.ID]
@@ -3617,7 +3706,9 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 						}
 					}
 					pip := onOff(a.pipOn, "关闭小窗", "小窗")
-					if iconButton(c.Key("pip"), iconPip, 17, onOff(a.pipOn, vid.accent, white), pip).Tooltip(tl(pip)).Clicked() {
+					pipBtn := iconButton(c.Key("pip"), iconPip, 17, onOff(a.pipOn, vid.accent, white), pip).Tooltip(tl(pip))
+					a.keyBadge(c, pipBtn, actPip)
+					if pipBtn.Clicked() {
 						a.setPip(!a.pipOn)
 					}
 					stealth := onOff(a.stealth.on, "关闭隐身模式", "隐身模式")
@@ -3626,6 +3717,7 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 					}
 					a.extPlayerButton(c, "dy-ext", a.dyHandoff)
 				})
+				place(immersive, func() { a.immersiveButton(c, "immersive") })
 			})
 			if single && s.v.Music.ID != "" { // always in 更多, which windowButtons draws
 				extra = append(extra, func() {
@@ -3644,16 +3736,50 @@ func (a *app) controls(c *ui.Context, s *slot, at time.Duration, w, alpha float3
 	})
 }
 
-func (a *app) barMore(c *ui.Context, extra []func()) {
+// barMoreNeed is what barMore takes of a bar, with its gap.
+const barMoreNeed = 40
+
+// barMoreFits reports whether 更多 shows for the items of a bar w wide that
+// show leaves out, as fitBar is given them. Where the room left is too little
+// it takes that of the last items shown, but for keep and those before core,
+// which a narrow bar would rather have than 更多.
+func barMoreFits(w, base float32, show []bool, widths []float32, core, keep int) bool {
+	room, rest := w-base, false
+	for i, iw := range widths {
+		if show[i] {
+			room -= iw
+		} else if iw > 0 {
+			rest = true
+		}
+	}
+	if !rest || w <= 0 {
+		return false
+	}
+	fewer := slices.Clone(show)
+	for i := len(widths) - 1; i >= core && room < barMoreNeed; i-- {
+		if show[i] && i != keep {
+			fewer[i] = false
+			room += widths[i]
+		}
+	}
+	if room < barMoreNeed {
+		return false
+	}
+	copy(show, fewer)
+	return true
+}
+
+// barMore is 更多, which holds what a player's bar has no room for.
+func (a *app) barMore(c *ui.Context, open *bool, extra []func()) {
 	if len(extra) == 0 {
-		a.barMoreOpen = false
+		*open = false
 		return
 	}
-	b := iconButton(c.Key("bar-more"), iconMore, 16, onOff(a.barMoreOpen, vid.accent, white), "更多播放选项").Tooltip(tl("更多"))
+	b := iconButton(c.Key("bar-more"), iconMore, 16, onOff(*open, vid.accent, white), "更多播放选项").Tooltip(tl("更多"))
 	if b.Clicked() {
-		a.barMoreOpen = !a.barMoreOpen
+		*open = !*open
 	}
-	a.barMenu(c, "bar-more-menu", b, &a.barMoreOpen, 356, func() {
+	a.barMenu(c, "bar-more-menu", b, open, 356, func() {
 		ui.Row(c).Wrap().Gap(6).Padding(4).AlignItems(ui.Center).Children(func() {
 			for _, draw := range extra {
 				draw()
@@ -3733,7 +3859,8 @@ func (a *app) pipIndicator() *indicator {
 // episode, a play button, 回到主窗口 and a close one, which pauses as it
 // leaves the main window minimized (#177), as a browser's
 // picture-in-picture does (#178). Escape is 回到主窗口. 抖音's comments show
-// beside the video once asked for (#1813).
+// beside the video once asked for (#1813), and its picture shows alone while
+// the pointer is on the upper half (#1848).
 func (a *app) pipView(c *ui.Context) {
 	if a.fqReaderPip() {
 		c.OnWindowShortcut(0, ui.KeyEscape, a.leavePip)
@@ -3800,7 +3927,7 @@ func (a *app) pipView(c *ui.Context) {
 		for _, k := range a.bound(actPlayPause).combos {
 			c.OnShortcut(k.mods, k.key, func() { toggle(); a.redraw() })
 		}
-		a.stepKeys(c, func(d int) {
+		a.stepKeys(c, a.pluginUpDown(), func(d int) {
 			if nav != nil {
 				a.pipStep(nav, d)
 			}
@@ -3914,12 +4041,15 @@ func (a *app) pipView(c *ui.Context) {
 			}
 		case bp != nil:
 			paused, title = bp.paused, biliPipTitle(bp)
+			a.videoRotation.show(bp.rotationTarget(), bp.pl.vp) // the minimized window builds no frame to
+			a.pipVideo.rotation = &a.videoRotation
 			if bp.pl.vp != nil {
 				a.pipVideo.video(c, bp.pl.vp, false, ui.Element{}, 0).Fill().Fit(ui.Contain)
-				a.fitPip(bp.pl.vp.Size())
+				w, h := bp.pl.vp.Size()
+				a.fitPip(rotatedVideoSize(w, h, a.videoRotation.turns))
 			}
 			if !videoPictureReady(bp.pl.vp) { // the next part or episode loading, not nothing to play
-				a.biliPipWaiting(c, bp.video.Cover, "正在解析 B 站播放流…")
+				a.biliPipWaiting(c, bp.video.Cover, onOff(bp.errMsg == "", "正在解析 B 站播放流…", "视频暂时无法播放"))
 			}
 			at, dur := bp.at(), bp.duration()
 			progress = func() { a.biliProgress(c, bp, at, dur) }
@@ -4067,17 +4197,34 @@ func (a *app) pipView(c *ui.Context) {
 		} else {
 			*speedOpen = false
 		}
-		ui.Box(c.Key("pip-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(func(ev ui.InputEvent) bool {
+		qualityOpen := ui.Local(box, "pip-quality-open", func() bool { return false })
+		if bp == nil {
+			*qualityOpen = false
+		}
+		menuOpen := *speedOpen || *qualityOpen
+		picture := ui.Box(c.Key("pip-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(func(ev ui.InputEvent) bool {
 			return a.pipPictureInput(ev, toggle, startPipSystemDrag)
 		})
-		if a.pipThrough.on || !box.Hovered() && !paused && !*speedOpen {
+		if a.pipThrough.on || !box.Hovered() && !paused && !menuOpen {
 			return
 		}
-		ui.Column(c).Absolute().Left(0).Right(0).Bottom(0).Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.6), 180).Children(func() {
+		// 抖音's picture is left alone while the pointer is on its upper half, above
+		// the bar where that reaches higher (#1848).
+		bar := ui.Local(box, "pip-bar", func() ui.Handle { return ui.Handle{} })
+		h := box.Bounds().H
+		if _, y, over := box.PointerPosition(); over && a.isShortVideo() && !paused && !menuOpen && !a.dragging && y < min(h/2, h-bar.Bounds(c).H) {
+			picture.Cursor(ui.CursorNone)
+			return
+		}
+		ui.Column(c).Bind(bar).Absolute().Left(0).Right(0).Bottom(0).Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.6), 180).Children(func() {
 			if progress != nil {
 				progress()
 			}
-			ui.Row(c).Wrap().Padding(2, 6).GapX(4).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			// B 站's bar, with two controls more, closes up in a narrow 小窗: two
+			// rows at 240 px, where the picture is 135 high (#1981).
+			tight := bp != nil && box.Bounds().W < 280
+			gap := onOff(tight, float32(0), 4)
+			ui.Row(c).Wrap().Padding(2, onOff(tight, float32(2), 6)).GapX(gap).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 				stepButton := func(key string, icon *ui.SVG, label string, can bool, d int) {
 					b := iconButton(c.Key(key), icon, 15, onOff(can, white, vid.faint), label)
 					if !can {
@@ -4097,11 +4244,17 @@ func (a *app) pipView(c *ui.Context) {
 				if step != nil {
 					stepButton("pip-next", iconNext, nextLabel, canNext, 1)
 				}
-				ui.Text(c, rawStr(tl(title)+remark)).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.85)).SingleLine().Basis(0).Grow(1).MinWidth(0)
+				if !tight {
+					ui.Text(c, rawStr(tl(title)+remark)).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.85)).SingleLine().Basis(0).Grow(1).MinWidth(0)
+				}
 				if canSpeed {
 					a.pipSpeedButton(c, bp, speedOpen)
 				}
-				ui.Row(c).Wrap().GapX(4).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+				if bp != nil {
+					a.pipQualityButton(c, bp, qualityOpen)
+					a.videoRotation.button(c, rotateBarButton{key: "pip-rotate"}, true)
+				}
+				ui.Row(c).Wrap().GapX(gap).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 					a.pipShapeButton(c)
 					pipPinLabel := onOff(a.pipPinned(), "取消置顶", "窗口置顶")
 					pin := iconButton(c.Key("pip-pin"), onOff(a.pipPinned(), iconPinFilled, iconPin), 16, onOff(a.pipPinned(), vid.accent, white), pipPinLabel).
@@ -4254,6 +4407,34 @@ func (a *app) pipSpeedButton(c *ui.Context, bp *biliPlayer, open *bool) {
 	})
 }
 
+// pipQualityButton is B 站's 清晰度 in 小窗's bar (#1981). What a pick has to
+// say goes over 小窗: the main window, which has the toasts, is minimized.
+func (a *app) pipQualityButton(c *ui.Context, bp *biliPlayer, open *bool) {
+	label := bp.qualityLabel()
+	b := pipChip(c.Key("pip-quality"), label, "清晰度："+label, "清晰度")
+	w, _ := c.Size()
+	opts := bp.qualityOptions()
+	const rowH = 28
+	// As many as fit between 小窗's top and the button, the rest to scroll to.
+	listH := min(float32(len(opts))*rowH, max(rowH*2, b.Bounds().Y-26))
+	a.pickerMenu(c, "pip-quality-menu", b, open, min(200, w-12), func() {
+		ui.Scroll(c.Key("pip-quality-list")).Height(listH).Children(func() {
+			for _, opt := range opts {
+				if !choice(c, biliQualityText(opt), opt.QN == bp.pb.Quality).Height(rowH).PaddingX(4).Shrink(0).Clicked() {
+					continue
+				}
+				*open = false
+				a.toast = ""
+				a.biliPickQualityFor(bp, opt)
+				if a.toast != "" {
+					*a.pipIndicator() = indicator{label: a.toast, fresh: true}
+				}
+				a.redraw()
+			}
+		})
+	})
+}
+
 func pipChip(c *ui.Context, text, label, tip string) ui.Element {
 	b := ui.ButtonBase(c).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label(tl(label)).Tooltip(tl(tip))
 	if b.Hovered() {
@@ -4300,7 +4481,7 @@ func (a *app) theaterSide(c *ui.Context, key string, w float32, panel func()) ui
 	// below them, so its own close button stays in reach.
 	winW, _ := a.roomSize(c)
 	top := float32(16)
-	if bar := c.TitleBar(); (!a.splitHorizontal() && bar.Right > 0) || winW-16-w < bar.Left {
+	if bar := c.TitleBar(); !a.biliKeepsTopBar() && ((!a.splitHorizontal() && bar.Right > 0) || winW-16-w < bar.Left) {
 		top = max(top, bar.Bottom+8)
 	}
 	box := ui.Row(c.Key(key)).Padding(top, 16, 16, 16).AlignItems(ui.Stretch)
@@ -4762,8 +4943,20 @@ func (a *app) fitSize(c *ui.Context, vw, vh int, sw, base float32, side theaterP
 	if vw <= 0 || vh <= 0 || winW <= 0 || winH <= 0 {
 		return nil
 	}
-	win := [2]float32{winW, winH}
-	p, gain := planFit(win, float32(vw)/float32(vh), side.w, a.contentRoom(c, win))
+	win, r := [2]float32{winW, winH}, float32(vw)/float32(vh)
+	p, gain := planFit(win, r, side.w, a.contentRoom(c, win))
+	if a.biliKeepsTopBar() { // the bar and the tabs take their part of the window (#1957)
+		chromeW, chromeH := a.browserChromeInset(c)
+		whole := [2]float32{winW + chromeW, winH + chromeH}
+		room := a.contentRoom(c, whole)
+		small, smallGain := planFit(whole, r, side.w, room)
+		chromeH += topBarHeight
+		p, gain = planFit([2]float32{winW, winH - topBarHeight}, r, side.w, [2]float32{room[0] - chromeW, room[1] - chromeH})
+		p.w, p.h = p.w+chromeW, p.h+chromeH
+		if minW, minH := a.modeMinSize(); p.w < float32(minW) || p.h < float32(minH) { // they go in a window so small
+			p, gain = small, min(gain, smallGain)
+		}
+	}
 	if gain < 8 {
 		return nil
 	}
@@ -6032,7 +6225,7 @@ func (a *app) sheetContent(c *ui.Context, sh *sheet, panelW float32) {
 			a.subtitlePanel(c, "dy-subs")
 		default:
 			if t == sheetTabMix {
-				a.mixHead(c, sh)
+				a.mixHead(c, sh, panelW)
 			}
 			ui.Column(c).Grow(1).MinHeight(0).Children(func() {
 				listFoot(c)
@@ -6229,7 +6422,7 @@ func (a *app) commentList(c *ui.Context, sh *sheet) {
 	}
 	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
 		listFoot(c)
-		a.scrollables.addList(&sh.list)
+		a.scrollables.addComments(&sh.list)
 		ui.List(c.Key("comment-list"), &sh.list, len(sh.rows), func(i int) {
 			r := sh.rows[i]
 			switch r.kind {
@@ -6558,7 +6751,7 @@ func (a *app) commentBody(c *ui.Context, sh *sheet, cm dy.Comment, size float32)
 			w, h = float32(bw)*s, float32(bh)*s
 		}
 		b := ui.ButtonBase(c.Key(fmt.Sprint("pic", i))).Size(w, h).Radius(8).Clip().Background(pal.hover).Margin(2, 0, 0, 0).FocusRing(false).Label(tl("查看评论图片"))
-		a.commentPicThumbMenu(b, cm, i)
+		a.commentPicThumbMenu(b, sh.v.Desc, cm, i)
 		b.Children(func() {
 			switch {
 			case player != nil:
@@ -6568,7 +6761,7 @@ func (a *app) commentBody(c *ui.Context, sh *sheet, cm dy.Comment, size float32)
 			}
 		})
 		if b.Clicked() {
-			a.openCommentPicViewer(a.img, cm.Pics, i, commentPicSaveBase(cm.ID, i))
+			a.openCommentPicViewer(a.img, cm.Pics, i, sh.v.Desc, cm.ID)
 		}
 	}
 }
@@ -6648,10 +6841,10 @@ func (a *app) searchPromptBar(c *ui.Context, p dy.SearchPrompt) {
 	})
 }
 
-// mixHead tops 合集: the series' name, collect toggle, how far it has come,
+// mixHead tops 合集: the series' name, which way 连播 goes through it, collect toggle, how far it has come,
 // how many episodes remain unwatched, and, opened near a late episode, the way
 // to its first.
-func (a *app) mixHead(c *ui.Context, sh *sheet) {
+func (a *app) mixHead(c *ui.Context, sh *sheet, panelW float32) {
 	m, f := sh.v.Mix, sh.feed(sheetTabMix)
 	a.syncMixWatchedFromHub(sh.v)
 	vs, _, _, _ := f.videos()
@@ -6660,6 +6853,7 @@ func (a *app) mixHead(c *ui.Context, sh *sheet) {
 		title := onOff(m.Name != "", "合集 · "+m.Name, "合集")
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tl(title)).FontSize(15).FontWeight(boldWeight(700)).TextColor(pal.strong).SingleLine().Grow(1).MinWidth(0)
+			a.mixOrderButton(c, panelW < 400)
 			a.mixCollectButton(c, "mix-collect", m.ID, func() { a.toggleMixCollectFromVideo(sh.v) })
 			if !a.isTikTok() && a.c != nil && m.ID != "" && ui.Link(c.Key("mix-download"), tl("缓存全部"), "").FontSize(13).TextColor(commentLinkInk()).Shrink(0).Clicked() {
 				pager := a.c.MixVideos(m.ID)
@@ -6733,6 +6927,9 @@ func (a *app) sheetVideoList(c *ui.Context, sh *sheet, t sheetTab, panelW float3
 			a.moreFeed(sh, t)
 		}
 	}
+	if t == sheetTabMix {
+		a.locateEpisode(sh, vs, busy, done, msg)
+	}
 	a.scrollables.addList(&f.list)
 	ui.List(c.Key(t), &f.list, len(vs)+1, func(i int) {
 		if i == len(vs) {
@@ -6775,6 +6972,7 @@ func (a *app) sheetVideoList(c *ui.Context, sh *sheet, t sheetTab, panelW float3
 					vMix.Mix.Name = sh.v.Mix.Name
 				}
 				a.recordMixWatched(vMix)
+				f.at = v.ID // pressed where it is: the list stays put
 			}
 			a.playSheetVideo(sh, t, i)
 		}
@@ -8048,6 +8246,16 @@ func ago(t, now time.Time) string {
 	switch {
 	case t.IsZero() || t.Unix() <= 0:
 		return ""
+	case uiVietnamese.Load():
+		switch {
+		case d < time.Hour:
+			return fmt.Sprintf("%d phút trước", max(1, int(d.Minutes())))
+		case d < 24*time.Hour:
+			return fmt.Sprintf("%d giờ trước", int(d.Hours()))
+		case d < 7*24*time.Hour:
+			return fmt.Sprintf("%d ngày trước", int(d.Hours()/24))
+		}
+		return t.Format("02/01/2006")
 	case uiEnglish.Load():
 		return agoEnglish(t, now, d)
 	case d < time.Hour:
@@ -8113,8 +8321,8 @@ func clock(d time.Duration) string {
 }
 
 func count(n int) string {
-	if uiEnglish.Load() {
-		return countEnglish(int64(n))
+	if latinUI() {
+		return compactCount(int64(n))
 	}
 	if n >= 10000 {
 		return fmt.Sprintf("%.1f万", float64(n)/10000)
@@ -8171,6 +8379,7 @@ var (
 	iconMouseThrough   = strokeIcon(`<path d="m9 9 5 12 1.8-5.2L21 14z"/><path d="M7.2 2.2 8 5.1"/><path d="m5.1 8-2.9-.8"/><path d="M14 4.1 12 6"/><path d="m6 12-1.9 2"/>`)
 	iconVolume         = strokeIcon(`<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/>`)
 	iconMuted          = strokeIcon(`<path d="M11 5 6 9H3v6h3l5 4z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/>`)
+	iconImmersive      = strokeIcon(`<path d="M4 8V5h3"/><path d="M20 8V5h-3"/><path d="M4 16v3h3"/><path d="M20 16v3h-3"/><path d="m10 9 5 3-5 3z"/>`) // the picture alone
 	iconFillWindow     = strokeIcon(`<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10V8h2"/><path d="M16 14v2h-2"/>`)
 	iconUnfill         = strokeIcon(`<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 8v2H8"/><path d="M14 16v-2h2"/>`)
 	iconExpand         = strokeIcon(`<path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/>`)
