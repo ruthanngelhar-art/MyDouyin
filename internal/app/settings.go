@@ -178,6 +178,7 @@ type settings struct {
 	SlideAlways           bool          `json:"slideAlways,omitempty"`           // 系统关闭动画时保留上下滑动 (#1555)
 	KeepIdleCaption       bool          `json:"keepIdleCaption,omitempty"`       // 空闲时保留标题 in 沉浸播放 (#795)
 	FSHideProgressBar     bool          `json:"fullscreenHideProgress,omitempty"` // 全屏隐藏进度条 (#1513)
+	FSHideSearchBar       bool          `json:"fullscreenHideSearch,omitempty"`   // 全屏隐藏搜索栏: 网页全屏 keeps the stage search field
 	ClearScreen           bool          `json:"clearScreen,omitempty"`           // 清屏模式: video alone, no title/rail/danmaku or bar flash on switch (#247)
 	ClearDanmaku          bool          `json:"clearDanmaku,omitempty"`          // 清屏时保留弹幕, as the bar's 弹幕 or B left it in 清屏 (#902)
 	LiveChatHidden        bool          `json:"liveChatHidden,omitempty"`        // Douyin chat opens by default in existing settings (#952)
@@ -567,6 +568,7 @@ func (s settings) equal(other settings) bool {
 		s.SlideAlways == other.SlideAlways &&
 		s.KeepIdleCaption == other.KeepIdleCaption &&
 		s.FSHideProgressBar == other.FSHideProgressBar &&
+		s.FSHideSearchBar == other.FSHideSearchBar &&
 		s.ClearScreen == other.ClearScreen &&
 		s.ClearDanmaku == other.ClearDanmaku &&
 		s.LiveChatHidden == other.LiveChatHidden &&
@@ -1242,6 +1244,7 @@ func (a *app) applySettings(s settings, load bool, file string) {
 	a.slideAlways = s.SlideAlways
 	a.keepIdleCaption = s.KeepIdleCaption
 	a.fsHideProgress = s.FSHideProgressBar
+	a.fsHideSearch = s.FSHideSearchBar
 	a.setClear(s.ClearScreen)
 	a.clearDanmaku = s.ClearDanmaku
 	a.setLiveChatHidden(s.LiveChatHidden)
@@ -1607,6 +1610,7 @@ func (a *app) current() settings {
 		SlideAlways:           a.slideAlways,
 		KeepIdleCaption:       a.keepIdleCaption,
 		FSHideProgressBar:     a.fsHideProgress,
+		FSHideSearchBar:       a.fsHideSearch,
 		ClearScreen:           a.clear,
 		ClearDanmaku:          a.clearDanmaku,
 		LiveChatHidden:        a.liveChatHidden,
@@ -3720,6 +3724,9 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 		})
 		s.row("全屏隐藏进度条", "全屏播放时，控制栏隐藏后不再显示画面底部的细进度条。动一下鼠标，控制栏和进度条照常出现", func() {
 			ui.Switch(c.Key("fsHideProgress"), &a.fsHideProgress).Label(tl("全屏隐藏进度条开关"))
+		})
+		s.row("全屏隐藏搜索栏", "全屏播放时画面顶部不再显示搜索栏，网页全屏照常显示；退出全屏后恢复，按搜索快捷键会退出全屏并聚焦顶栏搜索框", func() {
+			ui.Switch(c.Key("fsHideSearch"), &a.fsHideSearch).Label(tl("全屏隐藏搜索栏开关"))
 		})
 		s.row("在应用内打开链接", "评论、简介和帖子里指向其他频道或已安装插件的视频、作者等链接，直接在对应频道打开。关闭后交给系统浏览器；按住 Alt 点击或右键也可临时用浏览器打开", func() {
 			on := !a.linksInBrowser

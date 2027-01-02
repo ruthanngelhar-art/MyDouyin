@@ -174,6 +174,9 @@ func (a *app) searchPicture(c *ui.Context, p *page, i int, viewport ui.Element) 
 				})
 			}
 		})
+		if v.ID != "" && v.ID == p.gridWatched {
+			cameFromMark(c)
+		}
 		if button.Clicked() {
 			switch {
 			case v.IsAlbum() || v.Live != nil:

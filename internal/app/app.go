@@ -271,6 +271,8 @@ type page struct {
 	worksFeed    *sheetFeed   // TA的作品 or 合集 feed backing this page, for paging upward too (#567, #1821)
 	worksDetour  bool         // stepped into from the page under it while TA的作品 showed: off that tab, a step goes back to it (#1003)
 	cameFrom     string       // an author's page: the video it was opened from, marked among the works (#1390)
+	gridShow     string       // the video just watched, to bring into view as the covers come back
+	gridWatched  string       // and its 刚刚看过 mark among them, until another plays or the list reloads
 	worksGrid    worksGrid    // and where its grid keeps them, while worksFeed is set
 	covers       coverShape   // the shape of the covers Douyin serves this list, which its cards take
 	related      *relatedSpot // 相关推荐 played from its list there: what it fetches goes through that spot's filter (#1041)
@@ -659,6 +661,7 @@ type app struct {
 	hideMusic       bool // 音乐标签 off: the caption names no music (#1804)
 	keepIdleCaption bool // 空闲时保留标题: in 沉浸播放 keep a single unshaded author + title line after controls hide (#795)
 	fsHideProgress  bool // 全屏隐藏进度条: no miniProgress in 全屏 (#1513)
+	fsHideSearch    bool // 全屏隐藏搜索栏: no stage search field in 全屏, 网页全屏 keeps it
 	turnToastsOff   bool // 点赞 / 收藏操作提示 off: a like or a save turns its icon without the toast saying so (#976)
 	worksStepOff    bool // 打开「TA的作品」时优先切换作者作品 off: the wheel and keys step the feed until 正在播放 locates the video (#1003)
 
@@ -5322,6 +5325,7 @@ func (a *app) empty(p *page) {
 		p.next = p.restart()
 	}
 	p.list, p.idx, p.playing, p.done, p.msg, p.paused = nil, 0, false, false, "", false
+	p.gridShow, p.gridWatched = "", ""
 	p.gridList = ui.ListState{}
 	p.find = mineFind{}
 	p.dramas, p.music = nil, nil
@@ -5334,6 +5338,7 @@ func (a *app) play(p *page, i int) {
 	p.list[i].clock.letGo(a.clockNow())
 	p.list[i].rewindAlbum(a.clockNow())
 	p.idx, p.playing, a.paused, a.sheet = i, true, false, nil
+	p.gridShow, p.gridWatched = "", ""
 	a.pickLiveRoom(p.list[i])
 	a.applyDefaultVideoPanel(p.list[i])
 	if a.mode == modeDouyin {
@@ -5457,6 +5462,7 @@ func (a *app) back() {
 	a.chaptersOpen = false
 	a.scaleOpen = false
 	if p := a.cur(); p.grid && p.playing {
+		p.noteGridReturn(true)
 		p.paused = a.paused
 		if p.idx < len(p.list) {
 			a.hold(p.list[p.idx])

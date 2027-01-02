@@ -202,6 +202,9 @@ func (a *app) setFeedGrid(on bool) {
 			return
 		}
 		shown := a.mode == modeDouyin && len(a.pages) > 0 && a.cur() == p
+		if on && shown {
+			p.noteGridReturn(false)
+		}
 		if on && shown && p.idx >= 0 && p.idx < len(p.list) {
 			a.hold(p.list[p.idx])
 		} else if on && p.idx >= 0 && p.idx < len(p.list) && p.list[p.idx] != nil {

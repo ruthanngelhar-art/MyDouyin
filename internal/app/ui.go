@@ -1321,10 +1321,11 @@ func fitSearchField(l, r, mid float32) (left, width float32) {
 // stageSearchField is where the search field sits in the stage in 网页全屏
 // and 全屏 (#1636), clear of the back button and the window's own buttons;
 // false on a stage too small to give up the room, or with nothing over the
-// picture: 清屏, or no video yet.
+// picture: 清屏, 全屏隐藏搜索栏 in 全屏, or no video yet. With the field
+// hidden, the search shortcut leaves 全屏 for the top bar's field, as in 清屏.
 func (a *app) stageSearchField(c *ui.Context) (left, width float32, ok bool) {
 	b := a.pictureBounds
-	if !a.theater || a.clear || a.shownVideo() == nil || b.H < 240 {
+	if !a.theater || a.clear || a.fsHideSearch && a.fullScreen() || a.shownVideo() == nil || b.H < 240 {
 		return 0, 0, false
 	}
 	winW, _ := c.Size()
@@ -2039,6 +2040,7 @@ func (a *app) grid(c *ui.Context, p *page) {
 	} else if n := p.find.count(len(p.list)); n > 0 {
 		nCardRows = (lead + n + cols - 1) / cols
 	}
+	p.revealGridWatched(cols, side, lead, hasBig, nCardRows)
 	totalRows := nCardRows + 1 // trailing status/footer row
 	if p == a.picks {
 		a.settlePickPreview(c, a.restPreview(hasBig))
@@ -2209,7 +2211,7 @@ func (a *app) card(c *ui.Context, p *page, i int, s *slot, viewport ui.Element) 
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.06))
 			}
 			a.dislikeButton(c, p, i, b.Hovered())
-			if v.ID != "" && v.ID == p.cameFrom {
+			if v.ID != "" && (v.ID == p.cameFrom || v.ID == p.gridWatched) {
 				cameFromMark(c)
 			}
 			if v.Live != nil {
@@ -2297,6 +2299,9 @@ func (a *app) bigCard(c *ui.Context, p *page, s *slot, width, height float32, vi
 			previewControls(c, &a.pickPrev.paused, &a.pickPrev.sound, a.sync)
 		} else {
 			a.watchBar(c, a.dyWatched(p, v), pal.accent)
+		}
+		if v.ID != "" && v.ID == p.gridWatched {
+			cameFromMark(c)
 		}
 		a.dislikeButton(c, p, 0, b.Hovered())
 	})
